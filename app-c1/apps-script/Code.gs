@@ -722,8 +722,11 @@ function log_(u, dpdId, aksi, objek, objekId, detail, alasan) {
 }
 
 function rootFolder_() {
-  var id = PropertiesService.getScriptProperties().getProperty('FOLDER_ID');
+  var id = String(PropertiesService.getScriptProperties().getProperty('FOLDER_ID') || '').trim();
   if (!id) throw new Error('FOLDER_ID belum diatur di Script Properties');
+  // boleh diisi link folder lengkap: ambil ID-nya saja
+  var m = /folders\/([A-Za-z0-9_-]+)/.exec(id) || /[?&]id=([A-Za-z0-9_-]+)/.exec(id);
+  if (m) id = m[1];
   return DriveApp.getFolderById(id);
 }
 
