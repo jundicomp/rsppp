@@ -38,9 +38,9 @@ function readBase64(file) {
 // File kecil (<= 3 MB) dikirim sekali jalan. File lebih besar, atau kalau kiriman sekali jalan putus,
 // dikirim bertahap per potongan ke Google Drive: tanpa batas ukuran, dan kalau koneksi putus
 // upload dilanjutkan dari potongan terakhir (bukan mengulang dari nol).
-const SINGLE_MAX = 3 * 1024 * 1024;
+const SINGLE_MAX = 1024 * 1024;     // <= 1 MB sekali jalan
 const KB256 = 256 * 1024;
-const CHUNK_START = 16 * KB256;     // 4 MB
+const CHUNK_START = 8 * KB256;      // 2 MB per potongan
 const CHUNK_MIN = 2 * KB256;        // 512 KB (koneksi sangat lambat)
 const MAX_RETRY = 8;
 const MAX_PARALLEL = 3;             // file yang diupload bersamaan; sisanya antre
