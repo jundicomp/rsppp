@@ -85,9 +85,10 @@ export default function Input() {
   const removeSlot = (jenis, key) => setSlots((s) => ({ ...s, [jenis]: s[jenis].filter((x) => x.key !== key) }));
 
   const doUpload = async (jenis, key, file, keterangan) => {
-    patchSlot(jenis, key, { status: 'uploading', progress: 1, fileName: file.name, size: file.size, error: '' });
+    patchSlot(jenis, key, { status: 'uploading', progress: 1, fileName: file.name, size: file.size, error: '', note: '', file });
     try {
-      const row = await uploadC1(file, { dpdId, jenis, keterangan, uploader: uploader.trim() }, (p) => patchSlot(jenis, key, { progress: p }));
+      const row = await uploadC1(file, { dpdId, jenis, keterangan, uploader: uploader.trim() },
+        (p, note) => patchSlot(jenis, key, note === undefined ? { progress: p } : { progress: p, note }));
       patchSlot(jenis, key, { progress: 100 });
       await new Promise((r) => setTimeout(r, 350));
       setC1((list) => [...(list || []), { ...row, justDone: true }]);
@@ -247,6 +248,7 @@ export default function Input() {
             {slots[tab].map((s, i) => (
               <SlotItem key={s.key} no={savedHere.length + i + 1} slot={s} label={tabMeta.label} disabled={noUploader}
                 onFiles={(files) => onFiles(tab, s, files)}
+                onRetry={() => doUpload(tab, s.key, s.file, s.keterangan)}
                 onNote={(v) => patchSlot(tab, s.key, { keterangan: v })}
                 onRemove={slots[tab].filter((x) => x.status !== 'uploading').length > 1 ? () => removeSlot(tab, s.key) : null} />
             ))}
@@ -368,7 +370,7 @@ function SavedItem({ no, row, label, note, fresh, state, onNote, onBlur, onView,
   );
 }
 
-function SlotItem({ no, slot, label, disabled, onFiles, onNote, onRemove }) {
+function SlotItem({ no, slot, label, disabled, onFiles, onRetry, onNote, onRemove }) {
   const ref = useRef(null);
   const [over, setOver] = useState(false);
   const busy = slot.status === 'uploading';
@@ -388,6 +390,7 @@ function SlotItem({ no, slot, label, disabled, onFiles, onNote, onRemove }) {
                 <Icon name="spin" size={12} stroke={3} className="spin" style={{ color: 'var(--brand-ink)' }} />
                 Mengupload {slot.progress}%{slot.size ? ' · ' + fmtSize(slot.size) : ''}
               </div>
+              {slot.note && <div className="file-sub" style={{ color: 'var(--hint)' }}>{slot.note}</div>}
             </div>
           </div>
           <ProgressLine pct={slot.progress} thin />
@@ -401,9 +404,14 @@ function SlotItem({ no, slot, label, disabled, onFiles, onNote, onRemove }) {
             onDragLeave={() => setOver(false)}
             onDrop={(e) => { e.preventDefault(); setOver(false); if (!disabled) onFiles(e.dataTransfer.files); }}>
             <Icon name="upload" size={22} stroke={2} style={{ color: 'var(--hint)' }} />
-            <span><b style={{ fontWeight: 600 }}>Pilih file Rekap Kecamatan (D Hasil)</b> <span className="hint-text">atau seret ke sini · PDF / foto · bisa pilih beberapa sekaligus</span></span>
+            <span><b style={{ fontWeight: 600 }}>Pilih file Rekap Kecamatan (D Hasil)</b> <span className="hint-text">atau seret ke sini · PDF, foto, atau file lain · ukuran bebas · bisa pilih beberapa sekaligus</span></span>
           </button>
-          {slot.status === 'error' && <div className="notice err">Upload "{slot.fileName}" gagal: {slot.error}. Pilih file lagi untuk mencoba ulang.</div>}
+          {slot.status === 'error' && (
+            <div className="notice err" style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <span style={{ flex: 1, minWidth: 200 }}>Upload "{slot.fileName}" belum berhasil: {slot.error}.</span>
+              {slot.file && <button type="button" className="btn btn-primary btn-sm" disabled={disabled} onClick={onRetry}>Coba lagi</button>}
+            </div>
+          )}
         </>
       )}
       <div className="field">

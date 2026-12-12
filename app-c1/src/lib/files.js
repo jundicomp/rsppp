@@ -15,7 +15,9 @@ export async function openC1File(row, mode = 'view') {
     }
   }
   try {
-    const { name, blob } = await fetchFile(row.id);
+    const { name, blob } = await fetchFile(row.id, (pct) => {
+      if (win && !win.closed) win.document.body.textContent = 'Memuat ' + row.fileName + '… ' + pct + '%';
+    });
     const url = URL.createObjectURL(blob);
     if (mode === 'view' && win) {
       win.location.href = url;
