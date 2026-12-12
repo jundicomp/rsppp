@@ -12,9 +12,10 @@ export function createRemote(url) {
         redirect: 'follow'
       });
     } catch (e) {
-      throw new Error('Tidak bisa terhubung ke server. Periksa koneksi internet.');
+      throw Object.assign(new Error('Tidak bisa terhubung ke server. Periksa koneksi internet.'), { retry: true });
     }
-    const json = await res.json().catch(() => ({ ok: false, error: 'Respon server tidak valid' }));
+    const json = await res.json().catch(() => null);
+    if (!json) throw Object.assign(new Error('Server Google sedang sibuk atau koneksi terganggu'), { retry: true });
     if (!json.ok) throw new Error(json.error || 'Terjadi kesalahan');
     return json.data;
   }
@@ -27,17 +28,20 @@ export function createRemote(url) {
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable && onProgress) onProgress(Math.min(95, Math.round((e.loaded / e.total) * 95)));
       };
+      // error jaringan / halaman error Google ditandai `retry` supaya bisa diulang otomatis
+      const netErr = (msg) => Object.assign(new Error(msg), { retry: true });
+      xhr.timeout = 5 * 60 * 1000;
       xhr.onload = () => {
-        try {
-          const json = JSON.parse(xhr.responseText);
-          if (!json.ok) return reject(new Error(json.error || 'Upload gagal'));
-          onProgress && onProgress(100);
-          resolve(json.data);
-        } catch (e) {
-          reject(new Error('Respon server tidak valid'));
+        let json;
+        try { json = JSON.parse(xhr.responseText); } catch (e) {
+          return reject(netErr('Server Google sedang sibuk atau koneksi terganggu'));
         }
+        if (!json.ok) return reject(new Error(json.error || 'Upload gagal'));
+        onProgress && onProgress(100);
+        resolve(json.data);
       };
-      xhr.onerror = () => reject(new Error('Upload terputus. Periksa koneksi lalu coba lagi.'));
+      xhr.onerror = () => reject(netErr('Koneksi terputus'));
+      xhr.ontimeout = () => reject(netErr('Koneksi terlalu lambat (waktu habis)'));
       xhr.send(JSON.stringify({ action, token, ...payload }));
     });
   }

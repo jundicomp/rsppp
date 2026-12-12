@@ -3,6 +3,79 @@ import { call, isDemo } from '../api/index.js';
 import { Loading, useToast } from '../components/ui.jsx';
 import Icon from '../components/Icon.jsx';
 
+const on = (v) => v === true || String(v) === '1';
+
+function NotifCard({ s, setS, busy, onSave }) {
+  const toast = useToast();
+  const [token, setToken] = useState('');
+  const [testing, setTesting] = useState(false);
+  const set = (k, v) => setS({ ...s, [k]: v });
+  const chk = (k) => ({ checked: on(s[k]), onChange: (e) => set(k, e.target.checked ? '1' : '') });
+  const aktif = on(s.notifAktif);
+  const ok = String(s.notifStatus || '').startsWith('OK');
+
+  const test = async () => {
+    setTesting(true);
+    try { const r = await call('testWa', { fonnteToken: token.trim(), target: s.notifNomor }); toast('Tes terkirim. ' + r.info); }
+    catch (e) { toast(e.message, 'err'); }
+    setTesting(false);
+  };
+
+  return (
+    <section className="card card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+        <div>
+          <h2 className="card-title">Notifikasi WhatsApp otomatis</h2>
+          <div className="card-sub hint-text">Pesan dikirim otomatis lewat Fonnte setiap ada input, tanpa perlu operator membuka WA.</div>
+        </div>
+        <label className="switch">
+          <input type="checkbox" {...chk('notifAktif')} />
+          <span>{aktif ? 'Aktif' : 'Nonaktif'}</span>
+        </label>
+      </div>
+
+      <div className="grid-2">
+        <div className="field">
+          <label className="label" htmlFor="ft">Token Fonnte</label>
+          <input id="ft" className="input" type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)}
+            placeholder={s.fonnteTokenSet ? '•••••••• (sudah tersimpan)' : 'Tempel token dari fonnte.com'} />
+          <div className="help">{s.fonnteTokenSet ? 'Kosongkan kalau tidak ingin mengganti token.' : 'Daftar di fonnte.com, hubungkan nomor WA pengirim (scan QR), lalu salin token di menu Device.'}</div>
+        </div>
+        <div className="field">
+          <label className="label" htmlFor="fn">Nomor / grup tujuan</label>
+          <textarea id="fn" className="textarea" rows={2} value={s.notifNomor || ''} onChange={(e) => set('notifNomor', e.target.value)} placeholder="0812xxxxxxx, 0813xxxxxxx" />
+          <div className="help">Pisahkan dengan koma. Bisa juga ID grup WA dari Fonnte (contoh 1203…@g.us).</div>
+        </div>
+      </div>
+
+      <div className="field">
+        <span className="label">Kirim notifikasi saat</span>
+        <div className="opt-list">
+          <label className="opt"><input type="checkbox" {...chk('notifRingkasan')} />
+            <span><b>Ringkasan berkala</b> <span className="help">— satu pesan berisi semua input baru per DPD, hanya kalau ada yang baru.</span></span>
+            <select className="select" style={{ width: 150, height: 38, marginLeft: 'auto' }} value={s.notifInterval || '30'} onChange={(e) => set('notifInterval', e.target.value)} disabled={!on(s.notifRingkasan)} aria-label="Interval ringkasan">
+              <option value="15">tiap 15 menit</option><option value="30">tiap 30 menit</option><option value="60">tiap 1 jam</option>
+            </select>
+          </label>
+          <label className="opt"><input type="checkbox" {...chk('notifSubmit')} />
+            <span><b>DPD menekan Submit</b> <span className="help">— satu pesan per laporan DPD.</span></span></label>
+          <label className="opt"><input type="checkbox" {...chk('notifUpload')} />
+            <span><b>Setiap file diupload</b> <span className="help">— paling cepat, tapi bisa sangat banyak pesan.</span></span></label>
+        </div>
+      </div>
+
+      {s.notifStatus && <div className={'notice ' + (ok ? 'ok' : 'err')}><div><b>Kiriman terakhir:</b> {s.notifStatus}</div></div>}
+      {s.notifTriggerInfo && <div className="notice"><div>{s.notifTriggerInfo}</div></div>}
+
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+        <button className="btn btn-primary" disabled={busy} onClick={() => onSave({ fonnteToken: token.trim() }).then(() => setToken(''))}>Simpan notifikasi</button>
+        <button className="btn btn-ghost" disabled={testing || (!token.trim() && !s.fonnteTokenSet) || !String(s.notifNomor || '').trim()} onClick={test}>
+          <Icon name="wa" size={16} /> {testing ? 'Mengirim…' : 'Kirim pesan tes'}</button>
+      </div>
+    </section>
+  );
+}
+
 export default function Settings() {
   const toast = useToast();
   const [s, setS] = useState(null);
@@ -14,9 +87,9 @@ export default function Settings() {
   const load = () => Promise.all([call('getSettings'), call('listDpd')]).then(([a, b]) => { setS(a); setDpds(b); setEdits({}); });
   useEffect(() => { load().catch((e) => toast(e.message, 'err')); }, [toast]);
 
-  const saveSettings = async () => {
+  const saveSettings = async (extra = {}) => {
     setBusy(true);
-    try { setS(await call('saveSettings', { settings: s })); toast('Pengaturan disimpan'); } catch (e) { toast(e.message, 'err'); }
+    try { setS(await call('saveSettings', { settings: { ...s, ...extra } })); toast('Pengaturan disimpan'); } catch (e) { toast(e.message, 'err'); }
     setBusy(false);
   };
 
@@ -49,8 +122,8 @@ export default function Settings() {
 
       <section className="card card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <div>
-          <h2 className="card-title">Laporan WhatsApp</h2>
-          <div className="card-sub hint-text">Setelah DPD menekan Submit, laporan dikirim ke nomor ini.</div>
+          <h2 className="card-title">Laporan WhatsApp dari operator</h2>
+          <div className="card-sub hint-text">Setelah DPD menekan Submit, operator diarahkan membuka WA untuk mengirim laporan lengkap ke nomor ini.</div>
         </div>
         <div className="grid-2">
           <div className="field">
@@ -67,8 +140,10 @@ export default function Settings() {
             <input id="url" className="input" value={s.appUrl || ''} onChange={(e) => setS({ ...s, appUrl: e.target.value })} placeholder="https://jundicomp.github.io/rsppp/dhasil/" />
           </div>
         </div>
-        <div><button className="btn btn-primary" onClick={saveSettings} disabled={busy}>Simpan pengaturan</button></div>
+        <div><button className="btn btn-primary" onClick={() => saveSettings()} disabled={busy}>Simpan pengaturan</button></div>
       </section>
+
+      <NotifCard s={s} setS={setS} busy={busy} onSave={saveSettings} />
 
       <section className="card" style={{ overflow: 'hidden' }}>
         <div className="card-head">

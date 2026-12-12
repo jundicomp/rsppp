@@ -10,7 +10,8 @@
 
 // ====== KONFIGURASI ======
 var SESSION_DAYS = 7;            // lama login berlaku
-var MAX_FILE_MB = 35;            // batas aman payload Apps Script (base64 menambah ~33%)
+var MAX_FILE_MB = 35;            // batas kiriman SEKALI JALAN; file lebih besar otomatis dikirim bertahap (tanpa batas)
+var CHUNK_TTL = 21600;           // sesi upload bertahap disimpan 6 jam
 var FRESH_MINUTES = 60;          // keterangan boleh dikoreksi tanpa password selama 60 menit setelah upload oleh orang yang sama
 var JENIS = ['dprri', 'prov', 'kab', 'dpd', 'pilpres'];
 var JENIS_LABEL = { dprri: 'DPR RI', prov: 'DPRD Provinsi', kab: 'DPRD Kab/Kota', dpd: 'DPD RI', pilpres: 'Pilpres' };
@@ -88,6 +89,8 @@ function setup() {
   if (!PropertiesService.getScriptProperties().getProperty('FOLDER_ID')) {
     msg += '\n\nPERHATIAN: Script Property FOLDER_ID belum diisi.';
   }
+  msg += '\n\nNotifikasi WA: ' + aturTriggerRingkasan_();
+  try { bersihkanUploadGagal(); } catch (e) { /* abaikan */ }
   Logger.log(msg);
   return msg;
 }
@@ -157,6 +160,10 @@ var HANDLERS = {
   updateC1: { roles: ['dpd', 'superadmin'], fn: updateC1_ },
   editC1: { roles: ['dpd', 'superadmin'], fn: editC1_ },
   deleteC1: { roles: ['dpd', 'superadmin'], fn: deleteC1_ },
+  startUpload: { roles: ['superadmin', 'dpd'], fn: startUpload_ },
+  uploadChunk: { roles: ['superadmin', 'dpd'], fn: uploadChunk_ },
+  uploadStatus: { roles: ['superadmin', 'dpd'], fn: uploadStatus_ },
+  getFileChunk: { roles: ALL, fn: getFileChunk_ },
   getFile: { roles: ALL, fn: getFile_ },
   listLog: { roles: ALL, fn: function (r, u) {
     return rows_('Log').filter(scopeFilter_(r, u)).sort(function (a, b) { return String(b.waktu).localeCompare(String(a.waktu)); });
@@ -169,8 +176,9 @@ var HANDLERS = {
   submit: { roles: ['dpd', 'superadmin'], fn: submit_ },
   dashboard: { roles: ALL, fn: dashboard_ },
 
-  getSettings: { roles: ALL, fn: function () { return settings_(); } },
+  getSettings: { roles: ALL, fn: function (r, u) { return publicSettings_(u); } },
   saveSettings: { roles: SUP, fn: saveSettings_ },
+  testWa: { roles: SUP, fn: testWa_ },
   listUsers: { roles: SUP, fn: function () { return rows_('Users').map(publicUser_); } },
   saveUser: { roles: SUP, fn: saveUser_ },
   resetPassword: { roles: SUP, fn: resetPassword_ },
@@ -389,20 +397,30 @@ function uploadC1_(r, u) {
   var dpdId = targetDpd_(r, u);
   if (JENIS.indexOf(r.jenis) < 0) throw new Error('Tingkatan tidak valid');
   if (!String(r.uploader || '').trim()) throw new Error('Nama pengupload wajib diisi');
-  if (!r.base64) throw new Error('File kosong');
-  var bytes = Utilities.base64Decode(r.base64);
-  if (bytes.length > MAX_FILE_MB * 1024 * 1024) throw new Error('File terlalu besar (maks ' + MAX_FILE_MB + ' MB)');
-  var folder = jenisFolder_(dpdId, r.jenis);
-  var safe = String(r.fileName || 'file').replace(/[\\/:*?"<>|]/g, '_');
-  var file = folder.createFile(Utilities.newBlob(bytes, r.mime || 'application/octet-stream', safe));
+  var safe = safeName_(r.fileName);
+  var file, size;
+  if (r.uploadId) {
+    // file besar: sudah dikirim bertahap lewat startUpload/uploadChunk
+    var prev = doneUpload_(r.uploadId);
+    if (prev) return prev; // permintaan diulang setelah koneksi putus: jangan catat dobel
+    file = takeUploaded_(r.uploadId, u, dpdId, r.jenis);
+    size = file.getSize();
+  } else {
+    if (!r.base64) throw new Error('File kosong');
+    var bytes = Utilities.base64Decode(r.base64);
+    file = jenisFolder_(dpdId, r.jenis).createFile(Utilities.newBlob(bytes, r.mime || 'application/octet-stream', safe));
+    size = bytes.length;
+  }
   var row = { id: 'c' + Date.now().toString(36) + Math.floor(Math.random() * 1e4), dpdId: dpdId, jenis: r.jenis,
     keterangan: String(r.keterangan || '').trim(), fileName: safe, fileId: file.getId(), fileUrl: file.getUrl(),
-    mime: r.mime || '', size: bytes.length, uploader: String(r.uploader).trim(), uploadedAt: now_(), userId: u.id, namaAsli: safe };
+    mime: r.mime || '', size: size, uploader: String(r.uploader).trim(), uploadedAt: now_(), userId: u.id, namaAsli: safe };
   withLock_(function () {
     row.fileName = applyName_(row, extOf_(safe), rows_(SH_DH));
     append_(SH_DH, row);
     log_(u, dpdId, 'UPLOAD', 'D Hasil', row.id, 'D Hasil ' + JENIS_LABEL[r.jenis] + ' · ' + row.fileName + ' (asli: ' + safe + ')' + (row.keterangan ? ' · "' + row.keterangan + '"' : ''), '');
   });
+  if (r.uploadId) CacheService.getScriptCache().put('upDone_' + r.uploadId, row.id, CHUNK_TTL);
+  try { notifyUpload_(row); } catch (e) { /* notifikasi gagal tidak membatalkan upload */ }
   return row;
 }
 
@@ -448,14 +466,20 @@ function editC1_(r, u) {
   if (ket !== String(row.keterangan)) notes.push('Keterangan: "' + row.keterangan + '" → "' + ket + '"');
   if (jenis !== row.jenis) notes.push('Jenis: ' + JENIS_LABEL[row.jenis] + ' → ' + JENIS_LABEL[jenis]);
   var aksi = 'EDIT';
-  if (r.base64) {
-    var bytes = Utilities.base64Decode(r.base64);
-    if (bytes.length > MAX_FILE_MB * 1024 * 1024) throw new Error('File terlalu besar (maks ' + MAX_FILE_MB + ' MB)');
-    var safe = String(r.fileName || 'file').replace(/[\\/:*?"<>|]/g, '_');
-    var file = jenisFolder_(row.dpdId, jenis).createFile(Utilities.newBlob(bytes, r.mime || 'application/octet-stream', safe));
+  if (r.base64 || r.uploadId) {
+    var safe = safeName_(r.fileName), file, size;
+    if (r.uploadId) {
+      if (doneUpload_(r.uploadId)) return c1Row_(r.id, u); // diulang setelah koneksi putus
+      file = takeUploaded_(r.uploadId, u, row.dpdId, jenis);
+      size = file.getSize();
+    } else {
+      var bytes = Utilities.base64Decode(r.base64);
+      file = jenisFolder_(row.dpdId, jenis).createFile(Utilities.newBlob(bytes, r.mime || 'application/octet-stream', safe));
+      size = bytes.length;
+    }
     trashFile_(row.fileId);
     patch.fileName = safe; patch.namaAsli = safe; patch.fileId = file.getId(); patch.fileUrl = file.getUrl();
-    patch.mime = r.mime || ''; patch.size = bytes.length;
+    patch.mime = r.mime || ''; patch.size = size;
     notes.push('File diganti dengan ' + safe + ' (file lama dihapus dari Drive)');
     aksi = 'GANTI_FILE';
   } else if (jenis !== row.jenis && row.fileId) {
@@ -468,6 +492,7 @@ function editC1_(r, u) {
     update_(SH_DH, row.id, patch);
     log_(u, row.dpdId, aksi, 'D Hasil', row.id, notes.join('; '), r.alasan);
   });
+  if (r.uploadId) CacheService.getScriptCache().put('upDone_' + r.uploadId, row.id, CHUNK_TTL);
   return Object.assign(row, patch);
 }
 
@@ -542,6 +567,145 @@ function rapikanNamaFile() {
 function trashFile_(fileId) {
   if (!fileId) return;
   try { DriveApp.getFileById(fileId).setTrashed(true); } catch (e) { /* file sudah tidak ada */ }
+}
+
+// ====== UPLOAD BERTAHAP (file besar, tanpa batas ukuran) ======
+// 1. startUpload  -> server membuka sesi "resumable upload" Google Drive di folder tujuan
+// 2. uploadChunk  -> browser mengirim potongan file (beberapa MB), server meneruskannya ke Drive
+// 3. uploadC1 / editC1 dengan uploadId -> file dicatat di sheet seperti biasa
+// Kalau koneksi putus, browser menanyakan uploadStatus lalu melanjutkan dari potongan terakhir.
+function safeName_(n) { return String(n || 'file').replace(/[\\/:*?"<>|]/g, '_'); }
+
+function upKey_(id) { return 'up_' + id; }
+
+function getUpload_(id, u) {
+  var raw = CacheService.getScriptCache().get(upKey_(id));
+  if (!raw) throw new Error('Sesi upload sudah kedaluwarsa. Pilih file lagi untuk mengulang.');
+  var s = JSON.parse(raw);
+  if (s.userId !== u.id) throw new Error('Sesi upload bukan milik akun ini');
+  return s;
+}
+
+function putUpload_(s) { CacheService.getScriptCache().put(upKey_(s.id), JSON.stringify(s), CHUNK_TTL); }
+
+function startUpload_(r, u) {
+  var size = Number(r.size) || 0;
+  if (size <= 0) throw new Error('File kosong');
+  var dpdId, jenis = r.jenis;
+  if (r.editId) {
+    // ganti file lewat Edit: cek password di awal supaya file besar tidak terlanjur terkirim
+    verifyPass_(u, r.password);
+    var row = c1Row_(r.editId, u);
+    dpdId = row.dpdId; jenis = jenis || row.jenis;
+  } else {
+    dpdId = targetDpd_(r, u);
+  }
+  if (JENIS.indexOf(jenis) < 0) throw new Error('Tingkatan tidak valid');
+  var folder = jenisFolder_(dpdId, jenis);
+  var mime = r.mime || 'application/octet-stream';
+  var res = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true', {
+    method: 'post', contentType: 'application/json; charset=UTF-8', muteHttpExceptions: true,
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), 'X-Upload-Content-Type': mime, 'X-Upload-Content-Length': String(size) },
+    payload: JSON.stringify({ name: '(sedang diupload) ' + safeName_(r.fileName), parents: [folder.getId()], mimeType: mime })
+  });
+  var loc = resHeader_(res, 'Location');
+  if (res.getResponseCode() !== 200 || !loc) throw new Error('Google Drive menolak membuka sesi upload (' + res.getResponseCode() + ')');
+  var s = { id: Utilities.getUuid(), url: loc, userId: u.id, dpdId: dpdId, jenis: jenis, size: size, mime: mime, fileId: '' };
+  putUpload_(s);
+  return { uploadId: s.id, next: 0 };
+}
+
+function resHeader_(res, name) {
+  var h = res.getAllHeaders();
+  var k = Object.keys(h).filter(function (x) { return x.toLowerCase() === name.toLowerCase(); })[0];
+  return k ? String(h[k]) : '';
+}
+
+// Tafsirkan jawaban Drive: 308 = belum selesai (Range: bytes=0-N), 200/201 = selesai.
+function chunkResult_(res, s) {
+  var code = res.getResponseCode();
+  if (code === 200 || code === 201) {
+    var body = JSON.parse(res.getContentText() || '{}');
+    s.fileId = body.id;
+    putUpload_(s);
+    return { done: true, next: s.size };
+  }
+  if (code === 308) {
+    var m = /bytes=0-(\d+)/.exec(resHeader_(res, 'Range'));
+    return { done: false, next: m ? Number(m[1]) + 1 : 0 };
+  }
+  if (code === 404 || code === 410) throw new Error('Sesi upload sudah kedaluwarsa. Pilih file lagi untuk mengulang.');
+  throw new Error('Google Drive gagal menerima potongan file (' + code + ')');
+}
+
+function uploadChunk_(r, u) {
+  var s = getUpload_(r.uploadId, u);
+  if (s.fileId) return { done: true, next: s.size };
+  var bytes = Utilities.base64Decode(r.base64 || '');
+  var start = Number(r.offset) || 0;
+  if (!bytes.length) throw new Error('Potongan file kosong');
+  var end = start + bytes.length - 1;
+  var res = UrlFetchApp.fetch(s.url, {
+    method: 'put', muteHttpExceptions: true, followRedirects: false, contentType: s.mime,
+    headers: { 'Content-Range': 'bytes ' + start + '-' + end + '/' + s.size }, payload: bytes
+  });
+  return chunkResult_(res, s);
+}
+
+// Tanya Drive sudah menerima sampai byte ke berapa (dipakai setelah koneksi putus).
+function uploadStatus_(r, u) {
+  var s = getUpload_(r.uploadId, u);
+  if (s.fileId) return { done: true, next: s.size };
+  var res = UrlFetchApp.fetch(s.url, {
+    method: 'put', muteHttpExceptions: true, followRedirects: false,
+    headers: { 'Content-Range': 'bytes */' + s.size }, payload: ''
+  });
+  return chunkResult_(res, s);
+}
+
+function doneUpload_(uploadId) {
+  var id = CacheService.getScriptCache().get('upDone_' + uploadId);
+  if (!id) return null;
+  return rows_(SH_DH).filter(function (x) { return x.id === id; })[0] || null;
+}
+
+// Hapus file "(sedang diupload) …" yang tidak pernah selesai (lebih dari 1 hari). Ikut jalan saat setup.
+function bersihkanUploadGagal() {
+  var n = 0, batas = Date.now() - 86400000;
+  var it = DriveApp.searchFiles('title contains "(sedang diupload)" and trashed = false');
+  while (it.hasNext()) {
+    var f = it.next();
+    if (f.getName().indexOf('(sedang diupload)') === 0 && f.getDateCreated().getTime() < batas) { f.setTrashed(true); n++; }
+  }
+  Logger.log(n + ' file upload yang tidak selesai dibuang ke sampah.');
+  return n;
+}
+
+// Ambil file hasil upload bertahap (sekali pakai) untuk dicatat di sheet.
+function takeUploaded_(uploadId, u, dpdId, jenis) {
+  var s = getUpload_(uploadId, u);
+  if (!s.fileId) throw new Error('Upload file belum selesai');
+  if (s.dpdId !== dpdId) throw new Error('File diupload untuk DPD lain');
+  CacheService.getScriptCache().remove(upKey_(uploadId));
+  var file = DriveApp.getFileById(s.fileId);
+  if (s.jenis !== jenis) { try { file.moveTo(jenisFolder_(dpdId, jenis)); } catch (e) { /* abaikan */ } }
+  return file;
+}
+
+// Unduh file per potongan (supaya file besar tetap bisa dibuka tanpa akses Drive).
+function getFileChunk_(r, u) {
+  var row = c1Row_(r.id, u);
+  if (!row.fileId) throw new Error('File tidak tersedia');
+  var size = Number(row.size) || DriveApp.getFileById(row.fileId).getSize();
+  var start = Number(r.offset) || 0;
+  var len = Math.min(Number(r.length) || 4194304, 8388608);
+  var end = Math.min(start + len, size) - 1;
+  var res = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + row.fileId + '?alt=media&supportsAllDrives=true', {
+    muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), Range: 'bytes=' + start + '-' + end }
+  });
+  if (res.getResponseCode() !== 206 && res.getResponseCode() !== 200) throw new Error('Gagal mengambil file dari Drive (' + res.getResponseCode() + ')');
+  return { name: row.fileName, mime: row.mime || 'application/octet-stream', size: size, offset: start,
+    base64: Utilities.base64Encode(res.getBlob().getBytes()) };
 }
 
 function getFile_(r, u) {
@@ -634,6 +798,7 @@ function submit_(r, u) {
     append_('Submissions', row);
     log_(u, dpdId, 'SUBMIT', 'Laporan', row.id, c1.length + ' file D Hasil, ' + bc.length + ' usulan bacaleg dilaporkan ke admin', '');
   });
+  try { notifySubmit_(dpdId, row); } catch (e) { /* abaikan */ }
   return row;
 }
 
@@ -665,16 +830,199 @@ function settings_() {
   return o;
 }
 
-function saveSettings_(r) {
+// Token Fonnte & pengaturan notifikasi hanya untuk superadmin; token tidak pernah dikirim balik ke browser.
+var SECRET_KEYS = ['fonnteToken'];
+var READONLY_KEYS = ['notifLast', 'notifStatus', 'fonnteTokenSet', 'notifTriggerInfo'];
+
+function publicSettings_(u) {
+  var o = settings_();
+  var hasToken = !!o.fonnteToken;
+  SECRET_KEYS.forEach(function (k) { delete o[k]; });
+  if (!u || u.role !== 'superadmin') {
+    Object.keys(o).forEach(function (k) { if (k.indexOf('notif') === 0) delete o[k]; });
+    return o;
+  }
+  o.fonnteTokenSet = hasToken;
+  return o;
+}
+
+function setSetting_(k, v) {
+  var ex = rows_('Settings').filter(function (x) { return x.key === k; })[0];
+  if (ex) updateBy_('Settings', 'key', k, { value: String(v) });
+  else append_('Settings', { key: k, value: String(v) });
+}
+
+function saveSettings_(r, u) {
   var s = r.settings || {};
-  return withLock_(function () {
+  withLock_(function () {
     Object.keys(s).forEach(function (k) {
-      var ex = rows_('Settings').filter(function (x) { return x.key === k; })[0];
-      if (ex) updateBy_('Settings', 'key', k, { value: String(s[k]) });
-      else append_('Settings', { key: k, value: String(s[k]) });
+      if (READONLY_KEYS.indexOf(k) >= 0) return;
+      if (k === 'fonnteToken' && !String(s[k]).trim() && !r.clearToken) return; // kosong = token lama tetap
+      setSetting_(k, k === 'fonnteToken' ? String(s[k]).trim() : s[k]);
     });
-    return settings_();
+    if (r.clearToken) setSetting_('fonnteToken', '');
   });
+  var info = aturTriggerRingkasan_();
+  var out = publicSettings_(u);
+  out.notifTriggerInfo = info;
+  return out;
+}
+
+// ====== NOTIFIKASI WHATSAPP (Fonnte) ======
+// Pengaturan (sheet Settings):
+//   notifAktif     '1' = notifikasi otomatis aktif
+//   fonnteToken    token device dari fonnte.com
+//   notifNomor     nomor/ID grup tujuan, pisahkan dengan koma (0812…, 62812…, atau 1203…@g.us)
+//   notifUpload    '1' = kirim setiap ada file D Hasil diupload
+//   notifSubmit    '1' = kirim saat DPD menekan Submit
+//   notifRingkasan '1' = kirim ringkasan berkala (hanya kalau ada input baru)
+//   notifInterval  15 / 30 / 60 (menit) untuk ringkasan
+function on_(v) { return v === true || v === 1 || String(v) === '1' || String(v).toUpperCase() === 'TRUE'; }
+
+function fmtWib_(iso) {
+  return Utilities.formatDate(iso ? new Date(iso) : new Date(), 'Asia/Jakarta', 'dd/MM/yyyy HH:mm') + ' WIB';
+}
+
+function shortDpd_(nama) { return String(nama || '').replace(/^DPD PKS\s+/i, ''); }
+
+function normTargets_(raw) {
+  return String(raw || '').split(/[,;\n]+/).map(function (x) {
+    x = x.trim();
+    if (!x) return '';
+    if (/@g\.us$/.test(x)) return x; // ID grup WA
+    x = x.replace(/[^0-9]/g, '');
+    if (x.indexOf('0') === 0) x = '62' + x.slice(1);
+    return x;
+  }).filter(function (x) { return x; }).join(',');
+}
+
+// Kirim pesan lewat Fonnte. Mengembalikan { ok, info }. Tidak pernah melempar error.
+function sendWa_(message, opt) {
+  opt = opt || {};
+  var st = settings_();
+  var token = opt.token || st.fonnteToken;
+  var target = normTargets_(opt.target || st.notifNomor);
+  if (!token) return { ok: false, info: 'Token Fonnte belum diisi' };
+  if (!target) return { ok: false, info: 'Nomor tujuan belum diisi' };
+  var res;
+  try {
+    var http = UrlFetchApp.fetch('https://api.fonnte.com/send', {
+      method: 'post', headers: { Authorization: token }, muteHttpExceptions: true,
+      payload: { target: target, message: message, countryCode: '62' }
+    });
+    var body = {};
+    try { body = JSON.parse(http.getContentText()); } catch (e) { /* bukan JSON */ }
+    res = body.status === true
+      ? { ok: true, info: 'Terkirim ke ' + target.split(',').length + ' tujuan' }
+      : { ok: false, info: 'Fonnte: ' + (body.reason || body.detail || ('HTTP ' + http.getResponseCode())) };
+  } catch (e) {
+    res = { ok: false, info: 'Gagal menghubungi Fonnte: ' + (e && e.message || e) };
+  }
+  try { setSetting_('notifStatus', (res.ok ? 'OK' : 'GAGAL') + ' · ' + fmtWib_() + ' · ' + res.info); } catch (e) { /* abaikan */ }
+  return res;
+}
+
+function testWa_(r) {
+  var msg = '✅ *Tes notifikasi berhasil*\n' + APP_NAME + '\n' + fmtWib_() +
+    '\n\nNomor ini akan menerima notifikasi input D Hasil.';
+  var res = sendWa_(msg, { token: String(r.fonnteToken || '').trim(), target: r.target });
+  if (!res.ok) throw new Error(res.info);
+  return res;
+}
+
+function dpdById_(id) { return rows_('DPD').filter(function (d) { return d.id === id; })[0] || { id: id, nama: id }; }
+
+// Progres satu DPD: { K, per: {jenis: n}, pct }
+function progDpd_(dpd, all) {
+  var K = parseInt(dpd.jumlahKecamatan, 10) || 0;
+  var per = {};
+  JENIS.forEach(function (j) { per[j] = 0; });
+  all.forEach(function (x) { if (x.dpdId === dpd.id && per[x.jenis] !== undefined) per[x.jenis]++; });
+  var done = 0;
+  JENIS.forEach(function (j) { done += K ? Math.min(per[j], K) : 0; });
+  return { K: K, per: per, done: done, target: K * JENIS.length, pct: K ? Math.round(done / (K * JENIS.length) * 100) : 0 };
+}
+
+function notifyUpload_(row) {
+  var st = settings_();
+  if (!on_(st.notifAktif) || !on_(st.notifUpload)) return;
+  var dpd = dpdById_(row.dpdId);
+  var p = progDpd_(dpd, rows_(SH_DH));
+  var L = ['📥 *D Hasil baru diupload*', '*' + shortDpd_(dpd.nama) + '* · ' + JENIS_LABEL[row.jenis],
+    'Keterangan: ' + (row.keterangan || '(belum diisi)'), 'Oleh: ' + row.uploader + ' · ' + fmtWib_(row.uploadedAt)];
+  if (p.K) L.push('Progres ' + JENIS_LABEL[row.jenis] + ': ' + Math.min(p.per[row.jenis], p.K) + '/' + p.K + ' kecamatan · total DPD ' + p.pct + '%');
+  sendWa_(L.join('\n'));
+}
+
+function notifySubmit_(dpdId, sub) {
+  var st = settings_();
+  if (!on_(st.notifAktif) || !on_(st.notifSubmit)) return;
+  var dpd = dpdById_(dpdId);
+  var all = rows_(SH_DH);
+  var p = progDpd_(dpd, all);
+  var L = ['📨 *Laporan DPD masuk*', '*' + shortDpd_(dpd.nama) + '*', 'Oleh: ' + sub.uploader + ' · ' + fmtWib_(sub.submittedAt), '',
+    '*Rekap Kecamatan (D Hasil): ' + sub.totalC1 + ' file*' + (p.K ? ' · progres ' + p.pct + '%' : '')];
+  JENIS.forEach(function (j) { L.push('▪ ' + JENIS_LABEL[j] + ': ' + p.per[j] + (p.K ? '/' + p.K : '')); });
+  L.push('', '*Usulan bacaleg: ' + sub.totalBacaleg + ' nama*');
+  if (st.appUrl) L.push('', st.appUrl);
+  sendWa_(L.join('\n'));
+}
+
+// Dipanggil pemicu waktu (trigger). Hanya mengirim kalau ada input baru sejak ringkasan terakhir.
+function kirimRingkasan() {
+  var st = settings_();
+  if (!on_(st.notifAktif) || !on_(st.notifRingkasan)) return 'nonaktif';
+  var since = st.notifLast || new Date(Date.now() - (parseInt(st.notifInterval, 10) || 30) * 60000).toISOString();
+  var until = now_();
+  var all = rows_(SH_DH);
+  var baru = all.filter(function (x) { return String(x.uploadedAt) > since && String(x.uploadedAt) <= until; });
+  var bc = rows_('Bacaleg').filter(function (x) { return String(x.createdAt) > since && String(x.createdAt) <= until; });
+  var subs = rows_('Submissions').filter(function (x) { return String(x.submittedAt) > since && String(x.submittedAt) <= until; });
+  setSetting_('notifLast', until);
+  if (!baru.length && !bc.length && !subs.length) return 'tidak ada input baru';
+  var dpds = rows_('DPD');
+  var L = ['📊 *Ringkasan input D Hasil*', Utilities.formatDate(new Date(since), 'Asia/Jakarta', 'dd/MM HH:mm') + ' – ' + fmtWib_(until), ''];
+  dpds.forEach(function (d) {
+    var mine = baru.filter(function (x) { return x.dpdId === d.id; });
+    var nb = bc.filter(function (x) { return x.dpdId === d.id; }).length;
+    var sb = subs.some(function (x) { return x.dpdId === d.id; });
+    if (!mine.length && !nb && !sb) return;
+    var p = progDpd_(d, all);
+    var head = '*' + shortDpd_(d.nama) + '*';
+    if (mine.length) head += ' +' + mine.length + ' file';
+    if (p.K) head += ' · progres ' + p.pct + '%';
+    L.push(head);
+    var per = {};
+    mine.forEach(function (x) { per[x.jenis] = (per[x.jenis] || 0) + 1; });
+    var parts = JENIS.filter(function (j) { return per[j]; }).map(function (j) { return JENIS_LABEL[j] + ' +' + per[j]; });
+    if (parts.length) L.push('   ' + parts.join(' · '));
+    if (nb) L.push('   Usulan bacaleg +' + nb);
+    if (sb) L.push('   ✅ sudah Submit laporan');
+  });
+  var tot = 0, tgt = 0;
+  dpds.forEach(function (d) { var p = progDpd_(d, all); tot += p.done; tgt += p.target; });
+  if (tgt) L.push('', 'Total se-provinsi: ' + Math.round(tot / tgt * 100) + '% (' + tot + '/' + tgt + ')');
+  if (st.appUrl) L.push(st.appUrl);
+  return sendWa_(L.join('\n')).info;
+}
+
+// Pasang / lepas pemicu ringkasan berkala sesuai pengaturan.
+function aturTriggerRingkasan_() {
+  var st = settings_();
+  try {
+    ScriptApp.getProjectTriggers().forEach(function (t) {
+      if (t.getHandlerFunction() === 'kirimRingkasan') ScriptApp.deleteTrigger(t);
+    });
+    if (!on_(st.notifAktif) || !on_(st.notifRingkasan)) return 'Ringkasan berkala nonaktif';
+    var n = parseInt(st.notifInterval, 10) || 30;
+    var b = ScriptApp.newTrigger('kirimRingkasan').timeBased();
+    if (n >= 60) b.everyHours(Math.round(n / 60)); else b.everyMinutes(n === 15 ? 15 : (n === 10 ? 10 : 30));
+    b.create();
+    if (!st.notifLast) setSetting_('notifLast', now_());
+    return 'Ringkasan dikirim tiap ' + (n >= 60 ? Math.round(n / 60) + ' jam' : n + ' menit') + ' (kalau ada input baru)';
+  } catch (e) {
+    return 'Pemicu ringkasan gagal dipasang: ' + (e && e.message || e) + '. Jalankan fungsi setup sekali dari editor Apps Script.';
+  }
 }
 
 // ====== SHEET HELPERS ======

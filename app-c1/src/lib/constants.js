@@ -21,5 +21,5 @@ export const ROLES = [
 ];
 export const ROLE_LABEL = Object.fromEntries(ROLES.map((r) => [r.id, r.label]));
 
-export const ACCEPT = '.pdf,.jpg,.jpeg,.png,.webp,.heic,application/pdf,image/*';
-export const MAX_FILE_MB = 35;
+// Semua jenis file boleh (PDF, foto, Word, Excel, ZIP, dll) dan tanpa batas ukuran: file besar dikirim bertahap.
+export const ACCEPT = undefined;

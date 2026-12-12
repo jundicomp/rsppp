@@ -134,6 +134,30 @@ Untuk mencoba di komputer sendiri: `npm run dev` di dalam folder `app-c1`.
 - Email dikirim lewat akun Google pemilik script (kuota Gmail biasa sekitar 100 email/hari, lebih dari cukup).
 - User yang belum mengisi email tetap direset oleh superadmin dari menu **User**.
 
+## Notifikasi WhatsApp otomatis (Fonnte)
+
+1. Daftar di [fonnte.com](https://fonnte.com), tambahkan device dengan nomor WA pengirim (scan QR), lalu salin **token** device.
+2. Di aplikasi: **Pengaturan → Notifikasi WhatsApp otomatis**. Aktifkan, tempel token, isi nomor tujuan (pisahkan dengan koma, atau ID grup `…@g.us`), lalu pilih kapan pesan dikirim:
+   - **Ringkasan berkala** (15/30/60 menit). Satu pesan berisi input baru per DPD, dan hanya terkirim kalau ada input baru. Pemicu waktunya dipasang otomatis saat disimpan.
+   - **DPD menekan Submit**: satu pesan per laporan.
+   - **Setiap file diupload**: satu pesan per file.
+3. Klik **Kirim pesan tes** untuk memastikan token dan nomor benar. Status kiriman terakhir tampil di kartu yang sama.
+
+Token hanya tersimpan di Sheet (`Settings`) dan tidak pernah dikirim ke browser. Kalau Fonnte gagal, upload dan submit tetap berjalan normal.
+
+## Upload tanpa batas ukuran & tahan koneksi putus
+
+- Semua jenis file boleh diupload (PDF, foto, Word, Excel, ZIP, dll), dan **tidak ada batas ukuran**.
+- File sampai 3 MB dikirim sekali jalan. File yang lebih besar dikirim **bertahap per potongan (4 MB)** langsung ke Google Drive lewat *resumable upload*.
+- Kalau koneksi putus atau server Google sibuk, upload otomatis diulang sampai 8 kali dan **dilanjutkan dari potongan terakhir**, bukan dari nol. Potongan juga diperkecil (sampai 512 KB) supaya lebih mudah lolos di sinyal lemah. Kalau tetap gagal, ada tombol **Coba lagi**.
+- Paling banyak 3 file diupload bersamaan, sisanya antre otomatis.
+- Membuka atau mengunduh file besar juga dilakukan per potongan.
+- File yang uploadnya tidak pernah selesai bernama `(sedang diupload) …` dan otomatis dibuang (setelah 1 hari) setiap kali `setup` dijalankan, atau jalankan `bersihkanUploadGagal` secara manual.
+
+## Tidak diindeks mesin pencari
+
+Aplikasi ini untuk internal, jadi semua halamannya diberi `<meta name="robots" content="noindex, nofollow, …">` (juga untuk Googlebot dan Bingbot). Ada juga `robots.txt` di folder aplikasi, dan halaman pengalih `/c1/` ikut diberi noindex. `index.html` di root repo sengaja tidak diubah.
+
 ## Edit, hapus, dan riwayat perubahan
 
 - **Konfirmasi password.** Setiap edit, ganti file, dan hapus (D Hasil maupun bacaleg) wajib dikonfirmasi dengan password akun yang sedang login. Pengecualian: keterangan yang baru diupload boleh langsung dikoreksi tanpa password selama 1 jam oleh akun yang sama.

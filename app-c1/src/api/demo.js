@@ -106,6 +106,7 @@ function demoPdf(title) {
   return btoa(out);
 }
 const ALL = ['superadmin', 'admin', 'dpd'];
+const on1 = (v) => String(v) === '1';
 
 // Penamaan file otomatis — sama persis dengan autoName_ di Code.gs
 const extOf = (n) => { const m = /\.([A-Za-z0-9]{1,6})$/.exec(String(n || '')); return m ? '.' + m[1].toLowerCase() : ''; };
@@ -249,8 +250,19 @@ export function createDemo() {
           bacaleg: db.bacaleg.filter((x) => x.dpdId === d.id).length, lastUpload: last, lastSubmit: subs[subs.length - 1] || '' };
       });
     }],
-    getSettings: [ALL, (db) => db.settings],
-    saveSettings: [['superadmin'], (db, r) => { Object.assign(db.settings, r.settings || {}); return db.settings; }],
+    getSettings: [ALL, (db, r, u) => {
+      const { fonnteToken, ...o } = db.settings;
+      if (u.role !== 'superadmin') return Object.fromEntries(Object.entries(o).filter(([k]) => !k.startsWith('notif')));
+      return { ...o, fonnteTokenSet: !!fonnteToken };
+    }],
+    saveSettings: [['superadmin'], (db, r) => {
+      const { fonnteToken, notifStatus, notifTriggerInfo, fonnteTokenSet, ...rest } = r.settings || {};
+      Object.assign(db.settings, rest);
+      if (fonnteToken) db.settings.fonnteToken = fonnteToken;
+      const { fonnteToken: t, ...pubS } = db.settings;
+      return { ...pubS, fonnteTokenSet: !!t, notifTriggerInfo: on1(db.settings.notifAktif) && on1(db.settings.notifRingkasan) ? 'Ringkasan dikirim tiap ' + (db.settings.notifInterval === '60' ? '1 jam' : (db.settings.notifInterval || '30') + ' menit') + ' (kalau ada input baru)' : 'Ringkasan berkala nonaktif' };
+    }],
+    testWa: [['superadmin'], () => { throw new Error('Mode demo: pesan tidak benar-benar dikirim. Hubungkan ke Apps Script dulu.'); }],
     listUsers: [['superadmin'], (db) => db.users.map((u) => pub(db, u))],
     saveUser: [['superadmin'], (db, r) => {
       const d = r.user || {};
